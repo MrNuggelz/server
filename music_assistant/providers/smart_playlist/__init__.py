@@ -194,6 +194,7 @@ class SmartPlaylistProvider(PluginProvider):
     _descriptions_store: dict[str, str]
     _unregister_handles: list[Callable[[], None]]
     _flush_lock: asyncio.Lock
+    _resolving_playlist_keys: set[str]
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
@@ -216,6 +217,7 @@ class SmartPlaylistProvider(PluginProvider):
         self._descriptions_store = {}
         self._unregister_handles = []
         self._flush_lock = asyncio.Lock()
+        self._resolving_playlist_keys = set()
         self._rules_dir = os.path.join(self.mass.storage_path, "smart_playlists")
         if not await asyncio.to_thread(os.path.exists, self._rules_dir):
             await asyncio.to_thread(os.makedirs, self._rules_dir, exist_ok=True)
@@ -389,31 +391,45 @@ class SmartPlaylistProvider(PluginProvider):
         if page > 0:
             return []
         resolved_id, rules = await self._resolve_rules_for_playlist_id(prov_playlist_id)
-        if rules is None:
-            return []
-        if not rules.is_dynamic:
-            return await self._evaluate_rules(rules)
-        user = get_current_user()
-        visible = visible_music_sources(self.mass, user) if user else None
-        if visible is not None and not visible:
-            # no source to sample from: the empty filter below would read as unrestricted
-            return []
-        # Tuple ensures a stable cache key and carries the filter into background SWR refreshes.
-        user_provider_filter = tuple(sorted(visible)) if visible is not None else ()
-        # Filter the cached sample at the boundary (not inside the cached evaluation) so a
-        # recency-filtered batch from a queue refill never gets cached and served to browse.
-        if (rules.favorites_only or rules.exclude_favorites) and user:
-            # favorites are personal, so this sample is keyed on (and evaluated as) the user
-            sample = await self._cached_dynamic_sample(
-                resolved_id, user_provider_filter, favorites_user_id=user.user_id
-            )
-        else:
-            sample = await self._cached_dynamic_sample(resolved_id, user_provider_filter)
-        # a cached sample carries the favorite state of whoever filled it
-        sample = await with_user_favorites(self.mass, user, sample)
-        if rules.exclude_favorites:
-            sample = [track for track in sample if track.favorite is not True]
-        return filter_tracks(sample)
+          # Guard against a playlist-membership condition (included/excluded_playlist_uris)
+          # that, directly or transitively, refers back to this same playlist. Without this,
+          # resolving that condition would re-enter this method and recurse indefinitely.
+          # Tolerate handle_async_init() not having run yet (e.g. in unit tests that construct
+          # the provider directly), rather than requiring every caller to init first.
+          self._resolving_playlist_keys = getattr(self, "_resolving_playlist_keys", set())
+          self_key = f"{self.instance_id}/{resolved_id}"
+          if self_key in self._resolving_playlist_keys:
+              self.logger.warning(
+                  "Skipping smart playlist %s: circular playlist reference detected", resolved_id
+              )
+              return []
+          self._resolving_playlist_keys.add(self_key)
+          try:
+              if not rules.is_dynamic:
+                  return await self._evaluate_rules(rules)
+              user = get_current_user()
+              visible = visible_music_sources(self.mass, user) if user else None
+              if visible is not None and not visible:
+                  # no source to sample from: the empty filter below would read as unrestricted
+                  return []
+              # Tuple ensures a stable cache key and carries the filter into background SWR refreshes.
+              user_provider_filter = tuple(sorted(visible)) if visible is not None else ()
+              # Filter the cached sample at the boundary (not inside the cached evaluation) so a
+              # recency-filtered batch from a queue refill never gets cached and served to browse.
+              if (rules.favorites_only or rules.exclude_favorites) and user:
+                  # favorites are personal, so this sample is keyed on (and evaluated as) the user
+                  sample = await self._cached_dynamic_sample(
+                      resolved_id, user_provider_filter, favorites_user_id=user.user_id
+                  )
+              else:
+                  sample = await self._cached_dynamic_sample(resolved_id, user_provider_filter)
+              # a cached sample carries the favorite state of whoever filled it
+              sample = await with_user_favorites(self.mass, user, sample)
+              if rules.exclude_favorites:
+                  sample = [track for track in sample if track.favorite is not True]
+              return filter_tracks(sample)
+          finally:
+              self._resolving_playlist_keys.discard(self_key)
 
     async def resolve_image(self, path: str) -> str | bytes:
         """Return the smart playlist provider icon as fallback image."""
@@ -854,14 +870,30 @@ class SmartPlaylistProvider(PluginProvider):
 
         # Apply exclusions regardless of source mode. Recency (don't repeat recently-played) is
         # no longer handled here: the player queue owns it globally for dynamic playlists.
-        excluded_genre_names, excl_album_type_ids = await asyncio.gather(
+        (
+            excluded_genre_names,
+            excl_album_type_ids,
+            included_playlist_track_uris,
+            excluded_playlist_track_uris,
+        ) = await asyncio.gather(
             self._resolve_excluded_genre_names(rules),
             self._get_album_ids_for_types(rules.excluded_album_types)
             if rules.excluded_album_types
             else asyncio.sleep(0),
+            self._resolve_playlist_membership_uris(rules.included_playlist_uris)
+            if rules.included_playlist_uris
+            else asyncio.sleep(0),
+            self._resolve_playlist_membership_uris(rules.excluded_playlist_uris)
+            if rules.excluded_playlist_uris
+            else asyncio.sleep(0),
         )
         tracks = self._apply_exclusions(
-            tracks, rules, excluded_genre_names, excl_album_type_ids or None
+            tracks,
+            rules,
+            excluded_genre_names,
+            excl_album_type_ids or None,
+            included_playlist_track_uris or None,
+            excluded_playlist_track_uris or None,
         )
         if rules.excluded_genre_ids:
             in_excluded_genre = await self.mass.music.genres.tracks_in_genres(
@@ -947,14 +979,18 @@ class SmartPlaylistProvider(PluginProvider):
         rules: SmartPlaylistRules,
         excluded_genre_names: set[str] | None = None,
         excl_album_type_ids: set[int] | None = None,
+        included_playlist_track_uris: set[str] | None = None,
+        excluded_playlist_track_uris: set[str] | None = None,
     ) -> list[Track]:
-        """Filter out tracks whose artist, album, URI, genre or album type is in the exclusion lists."""
+        """Filter tracks by exclusion lists, album type and required playlist membership."""
         if (
             not rules.excluded_artist_ids
             and not rules.excluded_album_ids
             and not rules.excluded_track_uris
             and not excluded_genre_names
             and not excl_album_type_ids
+            and not included_playlist_track_uris
+            and not excluded_playlist_track_uris            
         ):
             return tracks
         excl_artists = set(rules.excluded_artist_ids)
@@ -962,6 +998,16 @@ class SmartPlaylistProvider(PluginProvider):
         excl_uris = set(rules.excluded_track_uris)
         result = []
         for track in tracks:
+            if included_playlist_track_uris is not None and (
+                not track.uri or track.uri not in included_playlist_track_uris
+            ):
+                continue
+            if (
+                excluded_playlist_track_uris
+                and track.uri
+                and track.uri in excluded_playlist_track_uris
+            ):
+                continue            
             if track.uri and track.uri in excl_uris:
                 continue
             if (
@@ -997,6 +1043,38 @@ class SmartPlaylistProvider(PluginProvider):
                 continue
             result.append(track)
         return result
+
+    async def _resolve_playlist_membership_uris(self, playlist_uris: list[str]) -> set[str]:
+        """
+        Resolve playlist URIs to the set of track URIs they currently contain.
+
+        Used for the included/excluded_playlist_uris rules. A playlist already being
+        resolved further up the call stack (directly or via a chain of smart playlists
+        referencing each other) is skipped rather than re-entered, to break cycles.
+        """
+        track_uris: set[str] = set()
+        for playlist_uri in playlist_uris:
+            try:
+                media_type, provider, item_id = await parse_uri(playlist_uri)
+            except Exception:
+                self.logger.warning("Cannot parse playlist URI: %s", playlist_uri)
+                continue
+            if media_type != MediaType.PLAYLIST:
+                self.logger.warning("Not a playlist URI: %s", playlist_uri)
+                continue
+            key = f"{provider}/{item_id}"
+            if key in self._resolving_playlist_keys:
+                self.logger.warning(
+                    "Skipping playlist %s: circular playlist reference detected", playlist_uri
+                )
+                continue
+            try:
+                async for track in self.mass.music.playlists.tracks(item_id, provider):
+                    if track.uri:
+                        track_uris.add(track.uri)
+            except MusicAssistantError as err:
+                self.logger.warning("Could not resolve playlist %s: %s", playlist_uri, err)
+        return track_uris
 
     def _filter_by_album_ids(self, tracks: list[Track], allowed_album_ids: set[int]) -> list[Track]:
         """Keep only tracks whose album ID is in the allowed set; pass through tracks with no resolvable album ID."""
